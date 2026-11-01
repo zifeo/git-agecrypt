@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
@@ -15,6 +16,16 @@ use crate::{
     git,
 };
 
+/// Environment variable holding the identity file text itself, never a path.
+pub(crate) const IDENTITY_ENV: &str = "GIT_AGECRYPT_IDENTITY";
+
+/// Set by `on` in the shared config. Without it (`init`) a missing key fails
+/// the checkout and the process filter decrypts in every worktree.
+pub(crate) const LOCK_KEY: &str = "git-agecrypt.policy.locked";
+
+/// Recipients fingerprint and plaintext of a ciphertext this worktree saw.
+pub(crate) type Seen = ([u8; 32], Vec<u8>);
+
 pub(crate) trait Context {
     type Repo: git::Repository;
 
@@ -24,15 +35,56 @@ pub(crate) trait Context {
 
     fn load_cache(&self, for_path: &Path) -> Result<Option<CacheEntry>>;
 
+    /// Plaintext hashes of every file decrypted in this worktree (check spots
+    /// copies of ring content outside the rings with them).
+    fn cached_plaintext_hashes(&self) -> Result<HashSet<[u8; 32]>>;
+
+    /// The working file still holds the plaintext last decrypted or encrypted.
+    fn matches_cache(&self, for_path: &Path) -> Result<bool> {
+        let Some(entry) = self.load_cache(for_path)? else {
+            return Ok(false);
+        };
+        Ok(fs::read(for_path)
+            .is_ok_and(|data| *blake3::hash(&data).as_bytes() == entry.plaintext_hash))
+    }
+
     fn current_exe(&self) -> Result<String>;
 
     fn remove_sidecar_files(&self) -> Result<()>;
+
+    /// Remember the plaintext of `ciphertext` and the recipients it was
+    /// encrypted to, so diffs and clean work later without a key.
+    fn store_plain(&self, ciphertext: &[u8], recipients: [u8; 32], plaintext: &[u8]) -> Result<()>;
+
+    fn load_plain(&self, ciphertext: &[u8]) -> Result<Option<Seen>>;
+
+    /// The shared config was wired by `on` ([`LOCK_KEY`]).
+    fn wired_by_on(&self) -> Result<bool>;
 
     fn age_identities(&self) -> Box<dyn Container<Item = AgeIdentity> + '_>;
 
     /// `git-agecrypt.config.identityCommand` values: commands that print an
     /// age identity file (e.g. a secret manager read), run once per process.
     fn identity_commands(&self) -> Result<Vec<String>>;
+
+    /// The identity file text in `GIT_AGECRYPT_IDENTITY`, when set and not
+    /// empty: a secret manager hands it to one command, nothing is stored.
+    fn identity_env(&self) -> Option<String> {
+        std::env::var(IDENTITY_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+    }
+
+    /// Any key source at all, so `on` can refuse before it unlocks anything.
+    fn has_identity_source(&self) -> Result<bool> {
+        Ok(self.identity_env().is_some()
+            || !self.identity_commands()?.is_empty()
+            || !self.age_identities().list()?.is_empty())
+    }
+
+    /// Policy digest pinned by `git-agecrypt on`, present only in an unlocked
+    /// worktree. When set, clean refuses to encrypt under any other policy.
+    fn pinned_policy(&self) -> Result<Option<String>>;
 
     fn config(&self) -> Result<AppConfig>;
 }
@@ -62,6 +114,47 @@ impl<R: git::Repository> ContextWrapper<R> {
         let relpath = for_path.strip_prefix(self.repo.workdir())?;
         Ok(self.cache_directory().join(cache::file_name(relpath)))
     }
+
+    /// Plaintext this worktree saw, by ciphertext hash. The worktree holds the
+    /// current plaintext anyway; `off` deletes these with the rest.
+    fn plain_path(&self, ciphertext: &[u8]) -> PathBuf {
+        self.sidecar_directory()
+            .join("plain")
+            .join(blake3::hash(ciphertext).to_hex().as_str())
+    }
+}
+
+/// Write `bytes` to `path` atomically, 0600 in a 0700 directory.
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let dir = path.parent().context("cache entry has no directory")?;
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)?;
+
+    let name = path.file_name().context("cache entry has no name")?;
+    let tmp = dir.join(format!(
+        "{}.tmp{}",
+        name.to_string_lossy(),
+        std::process::id()
+    ));
+    let write_result = (|| -> io::Result<()> {
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&tmp)?.write_all(bytes)?;
+        fs::rename(&tmp, path)
+    })();
+    if let Err(e) = write_result {
+        let _ = fs::remove_file(&tmp);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 impl<R: git::Repository> Context for ContextWrapper<R> {
@@ -71,36 +164,32 @@ impl<R: git::Repository> Context for ContextWrapper<R> {
     }
 
     fn store_cache(&self, for_path: &Path, entry: &CacheEntry) -> Result<()> {
-        let final_path = self.cache_path(for_path)?;
-        let dir = self.cache_directory();
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(&dir)?;
+        write_private(&self.cache_path(for_path)?, &entry.encode())
+    }
 
-        let name = final_path.file_name().context("cache entry has no name")?;
-        let tmp = dir.join(format!(
-            "{}.tmp{}",
-            name.to_string_lossy(),
-            std::process::id()
-        ));
-        let write_result = (|| -> io::Result<()> {
-            let mut opts = OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.mode(0o600);
-            }
-            opts.open(&tmp)?.write_all(&entry.encode())?;
-            fs::rename(&tmp, &final_path)
-        })();
-        if let Err(e) = write_result {
-            let _ = fs::remove_file(&tmp);
-            return Err(e.into());
+    fn store_plain(&self, ciphertext: &[u8], recipients: [u8; 32], plaintext: &[u8]) -> Result<()> {
+        let path = self.plain_path(ciphertext);
+        if path.exists() {
+            return Ok(());
         }
-        Ok(())
+        write_private(&path, &[&recipients[..], plaintext].concat())
+    }
+
+    fn load_plain(&self, ciphertext: &[u8]) -> Result<Option<Seen>> {
+        let path = self.plain_path(ciphertext);
+        let data = match fs::read(&path) {
+            Ok(data) => data,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+        };
+        let Some((recipients, plaintext)) = data.split_first_chunk::<32>() else {
+            bail!("unreadable plaintext entry {}", path.display());
+        };
+        Ok(Some((*recipients, plaintext.to_vec())))
+    }
+
+    fn wired_by_on(&self) -> Result<bool> {
+        Ok(crate::gitcli::config_get(self.repo.workdir(), LOCK_KEY)?.is_some())
     }
 
     fn load_cache(&self, for_path: &Path) -> Result<Option<CacheEntry>> {
@@ -118,6 +207,21 @@ impl<R: git::Repository> Context for ContextWrapper<R> {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(e) => bail!(e),
         }
+    }
+
+    fn cached_plaintext_hashes(&self) -> Result<HashSet<[u8; 32]>> {
+        let entries = match fs::read_dir(self.cache_directory()) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashSet::new()),
+            Err(e) => return Err(e.into()),
+        };
+        let mut out = HashSet::new();
+        for entry in entries {
+            if let Some(cached) = CacheEntry::decode(&fs::read(entry?.path())?) {
+                out.insert(cached.plaintext_hash);
+            }
+        }
+        Ok(out)
     }
 
     fn current_exe(&self) -> Result<String> {
@@ -167,6 +271,13 @@ impl<R: git::Repository> Context for ContextWrapper<R> {
             .list_config(r"^git-agecrypt\.config\.identitycommand$")?)
     }
 
+    fn pinned_policy(&self) -> Result<Option<String>> {
+        Ok(self
+            .repo
+            .list_config(r"^git-agecrypt\.policy\.pinned$")?
+            .pop())
+    }
+
     fn config(&self) -> Result<AppConfig> {
         Ok(AppConfig::load(
             &PathBuf::from("git-agecrypt.toml"),
@@ -199,7 +310,14 @@ mod tests {
         fn path(&self) -> &Path {
             &self.gitdir
         }
+        fn has_blob(&self, _: &[u8]) -> git::Result<bool> {
+            Ok(false)
+        }
+
         fn get_file_contents(&self, _: &Path) -> git::Result<Vec<u8>> {
+            unimplemented!()
+        }
+        fn get_index_contents(&self, _: &Path) -> git::Result<Vec<u8>> {
             unimplemented!()
         }
         fn add_config(&self, _: &str, _: &str) -> git::Result<()> {

@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: MPL-2.0
 
 use std::{
-    cell::OnceCell,
+    cell::{Cell, OnceCell},
     fs,
-    io::{self, Read, Write},
+    io::{self, IsTerminal, Read, Write},
     path::Path,
     process::{Command, Stdio},
 };
@@ -15,12 +15,18 @@ use anyhow::{Context as _, Result, bail};
 use crate::{
     age,
     cache::{self, CacheEntry},
-    ctx::Context,
+    ctx::{Context, IDENTITY_ENV},
     git::Error as GitError,
     git::Repository,
+    policy,
 };
 
 type Identities = Vec<Box<dyn ::age::Identity>>;
+
+/// What a diff shows for a ring file when the git command has no key, before
+/// a short hash of the ciphertext: without it both sides read the same and git
+/// would show no change at all.
+const KEYLESS_TEXTCONV: &str = "age ciphertext, no key in this git command:";
 
 pub(crate) struct CommandContext<C: Context> {
     pub ctx: C,
@@ -28,6 +34,10 @@ pub(crate) struct CommandContext<C: Context> {
     /// store once. A failure is kept too: a cancelled secret-store prompt must
     /// not come back once per file.
     identities: OnceCell<std::result::Result<Identities, String>>,
+    /// The keyless notice is said once per git command, not once per file.
+    warned: Cell<bool>,
+    /// Read once: a git config lookup per file would cost a process each.
+    on: OnceCell<bool>,
 }
 
 impl<C: Context> CommandContext<C> {
@@ -35,23 +45,80 @@ impl<C: Context> CommandContext<C> {
         Self {
             ctx,
             identities: OnceCell::new(),
+            warned: Cell::new(false),
+            on: OnceCell::new(),
         }
     }
 
     fn identities(&self) -> Result<&Identities> {
         self.identities
-            .get_or_init(|| self.load_identities().map_err(|e| format!("{e:#}")))
+            .get_or_init(|| identities_at_hand(&self.ctx).map_err(|e| format!("{e:#}")))
             .as_ref()
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
-    fn load_identities(&self) -> Result<Identities> {
-        let mut ids = age::load_identities(&self.get_identities()?)?;
-        for command in self.ctx.identity_commands()? {
-            let printed = run_identity_command(&command)?;
-            ids.extend(age::identities_from_text(printed.expose_secret())?);
+    /// No key in this process: `GIT_AGECRYPT_IDENTITY` lives only for the
+    /// command a secret manager filled it for, so a later pull has none.
+    /// Only behind `on`: elsewhere a missing key fails the git command.
+    fn keyless(&self) -> Result<bool> {
+        Ok(self.identities()?.is_empty() && self.on()?)
+    }
+
+    fn on(&self) -> Result<bool> {
+        if let Some(on) = self.on.get() {
+            return Ok(*on);
         }
-        Ok(ids)
+        let on = self.ctx.wired_by_on()?;
+        Ok(*self.on.get_or_init(|| on))
+    }
+
+    /// Behind `on` only: an `init` clone keeps no plaintext history.
+    fn remember(&self, ciphertext: &[u8], recipients: [u8; 32], plaintext: &[u8]) -> Result<()> {
+        if self.on()? {
+            self.ctx.store_plain(ciphertext, recipients, plaintext)?;
+        }
+        Ok(())
+    }
+
+    /// The index or HEAD blob, when this worktree saw it hold `contents`
+    /// (for `recipients`, if given). Without it, a keyless clean could only
+    /// encrypt anew, and git would take the same plaintext for a change.
+    fn seen_blob(
+        &self,
+        file: &Path,
+        contents: &[u8],
+        recipients: Option<[u8; 32]>,
+    ) -> Result<Option<Vec<u8>>> {
+        if !self.on()? {
+            return Ok(None);
+        }
+        let repo = self.ctx.repo();
+        for blob in [repo.get_index_contents(file), repo.get_file_contents(file)] {
+            let blob = match blob {
+                Ok(blob) => blob,
+                Err(GitError::NotExist(_)) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            if let Some((fp, plain)) = self.ctx.load_plain(&blob)?
+                && plain == contents
+                && recipients.is_none_or(|r| fp == r)
+            {
+                return Ok(Some(blob));
+            }
+        }
+        Ok(None)
+    }
+
+    /// For a person at a terminal only: a diff smudges every blob it shows
+    /// too, and tools that capture stderr (gitleaks) take any line for a
+    /// failure.
+    fn warn_keyless(&self) {
+        if !self.warned.replace(true) && io::stderr().is_terminal() {
+            eprintln!(
+                "git-agecrypt: no key in this git command, ring files stay ciphertext \
+                 here: git-agecrypt on decrypts them"
+            );
+        }
     }
 
     pub(crate) fn clean(&self, file: impl AsRef<Path>) -> Result<()> {
@@ -68,6 +135,44 @@ impl<C: Context> CommandContext<C> {
     pub(crate) fn clean_bytes(&self, file: &Path, contents: Vec<u8>) -> Result<Vec<u8>> {
         log::info!("Encrypting file");
         let workdir = self.ctx.repo().workdir().to_path_buf();
+        // A policy that no longer parses (a bad pull) has moved too.
+        let drifted = match self.ctx.pinned_policy()? {
+            Some(pinned) => policy::digest(&workdir).map_or(true, |d| d != pinned),
+            None => false,
+        };
+        if drifted {
+            // git re-cleans stat-dirty files on reset, status or stash: what git
+            // already holds goes back unchanged, nothing is encrypted anew.
+            if let Some(seen) = self.seen_blob(&workdir.join(file), &contents, None)? {
+                return Ok(seen);
+            }
+            if let Some(held) = self.held_ciphertext(&workdir.join(file), &contents)? {
+                return Ok(held);
+            }
+            bail!(
+                "rings or recipients changed since git-agecrypt on: refusing to encrypt {}",
+                file.display()
+            );
+        }
+        // Already ciphertext: a blob git holds (a failed smudge left it) or one a
+        // key here opens (a copied .age). Encrypting it again would hide it
+        // behind two layers; storing an unknown one as-is could store plaintext
+        // behind a forged header.
+        if contents.starts_with(age::MAGIC) {
+            if self.ctx.repo().has_blob(&contents)?
+                || matches!(
+                    age::decrypt_with(self.identities()?, &contents),
+                    Ok(Some(_))
+                )
+            {
+                return Ok(contents);
+            }
+            bail!(
+                "{}: starts like age ciphertext, but neither git nor a key here knows it: \
+                 refusing to store it as-is",
+                file.display()
+            );
+        }
         let file = workdir.join(file);
         let hash = *blake3::hash(&contents).as_bytes();
         let recipients = self.ctx.config()?.get_public_keys(&file)?;
@@ -75,6 +180,16 @@ impl<C: Context> CommandContext<C> {
         let known =
             |e: &CacheEntry| e.recipients == fp || e.recipients == cache::UNKNOWN_RECIPIENTS;
         let entry = self.ctx.load_cache(&file)?;
+        // The index first: the cache may hold another encryption of the same
+        // plaintext, which git would take for a change. Not after rekey.
+        if entry
+            .as_ref()
+            .is_none_or(|e| e.recipients != cache::FORCE_REENCRYPT)
+            && let Some(seen) = self.seen_blob(&file, &contents, Some(fp))?
+        {
+            self.store(&file, hash, fp, seen.clone())?;
+            return Ok(seen);
+        }
 
         if let Some(e) = &entry
             && e.plaintext_hash == hash
@@ -83,18 +198,37 @@ impl<C: Context> CommandContext<C> {
             if e.recipients == cache::UNKNOWN_RECIPIENTS {
                 self.store(&file, hash, fp, e.ciphertext.clone())?;
             }
+            self.remember(&e.ciphertext, fp, &contents)?;
             return Ok(e.ciphertext.clone());
         }
         if entry.as_ref().is_none_or(known)
-            && let Some(head) = self.head_ciphertext_for(&file, &contents)?
+            && let Some(head) = self.head_ciphertext_for(&file, &contents, entry.as_ref())?
         {
             self.store(&file, hash, fp, head.clone())?;
+            self.remember(&head, fp, &contents)?;
             return Ok(head);
         }
         log::debug!("File or recipients changed since last encryption, re-encrypting");
         let res = age::encrypt(&recipients, &mut &contents[..])?;
         self.store(&file, hash, fp, res.clone())?;
+        self.remember(&res, fp, &contents)?;
         Ok(res)
+    }
+
+    /// A blob git holds for `contents`: the ciphertext itself, or the cached
+    /// ciphertext of unchanged plaintext.
+    fn held_ciphertext(&self, file: &Path, contents: &[u8]) -> Result<Option<Vec<u8>>> {
+        let repo = self.ctx.repo();
+        if contents.starts_with(age::MAGIC) {
+            return Ok(repo.has_blob(contents)?.then(|| contents.to_vec()));
+        }
+        let hash = *blake3::hash(contents).as_bytes();
+        Ok(match self.ctx.load_cache(file)? {
+            Some(e) if e.plaintext_hash == hash && repo.has_blob(&e.ciphertext)? => {
+                Some(e.ciphertext)
+            }
+            _ => None,
+        })
     }
 
     fn store(&self, file: &Path, hash: [u8; 32], fp: [u8; 32], ciphertext: Vec<u8>) -> Result<()> {
@@ -108,8 +242,17 @@ impl<C: Context> CommandContext<C> {
         )
     }
 
-    /// HEAD's ciphertext when it decrypts to `contents`, so the index does not churn.
-    fn head_ciphertext_for(&self, file: &Path, contents: &[u8]) -> Result<Option<Vec<u8>>> {
+    /// HEAD's ciphertext when it decrypts to `contents`, so the index does not
+    /// churn. Encrypting needs public keys only, so this never asks for a key
+    /// it does not need: a cache entry holding HEAD's ciphertext already says
+    /// whether `contents` is HEAD's plaintext, and without a key a fresh
+    /// encryption only costs a new blob.
+    fn head_ciphertext_for(
+        &self,
+        file: &Path,
+        contents: &[u8],
+        entry: Option<&CacheEntry>,
+    ) -> Result<Option<Vec<u8>>> {
         let head = match self.ctx.repo().get_file_contents(file) {
             Ok(v) => v,
             Err(GitError::NotExist(s)) => {
@@ -118,25 +261,15 @@ impl<C: Context> CommandContext<C> {
             }
             Err(e) => return Err(e.into()),
         };
-        let decrypted = age::decrypt_with(self.identities()?, &head)?.unwrap_or_default();
+        if entry.is_some_and(|e| e.ciphertext == head) {
+            return Ok(None);
+        }
+        let ids = match self.identities() {
+            Ok(ids) if !ids.is_empty() => ids,
+            _ => return Ok(None),
+        };
+        let decrypted = age::decrypt_with(ids, &head)?.unwrap_or_default();
         Ok((decrypted == contents).then_some(head))
-    }
-
-    fn get_identities(&self) -> Result<Vec<String>> {
-        log::debug!("Loading identities from config");
-        // Go through the AgeIdentities container so the (anchored, namespaced)
-        // git-config lookup is shared with the rest of the CLI. The previous
-        // direct call to `list_config("identity")` matched any config entry
-        // whose name contained "identity" as a substring.
-        let all_identities: Vec<String> = self
-            .ctx
-            .age_identities()
-            .list()?
-            .into_iter()
-            .map(|i| i.path)
-            .collect();
-        log::debug!("Loaded identities from config; identities='{all_identities:?}'");
-        Ok(all_identities)
     }
 
     pub(crate) fn smudge(&self, file: impl AsRef<Path>) -> Result<()> {
@@ -150,6 +283,12 @@ impl<C: Context> CommandContext<C> {
         log::info!("Decrypting file");
         let file = self.ctx.repo().workdir().join(file);
 
+        if self.keyless()? && encrypted.starts_with(age::MAGIC) {
+            // git already holds this blob: clean hands it back unchanged, so
+            // the file is not dirty and no plaintext exists anywhere.
+            self.warn_keyless();
+            return Ok(encrypted);
+        }
         if age::crlf_rewritten(&encrypted) {
             bail!(
                 "{} looks like an age file whose line endings were rewritten (CRLF), so it \
@@ -171,18 +310,33 @@ impl<C: Context> CommandContext<C> {
             .and_then(|c| c.get_public_keys(&file).ok())
             .map(|keys| cache::recipients_fingerprint(&keys))
             .unwrap_or(cache::UNKNOWN_RECIPIENTS);
+        self.remember(&encrypted, fp, &rv)?;
         self.store(&file, *blake3::hash(&rv).as_bytes(), fp, encrypted)?;
         Ok(rv)
     }
 
     /// One process per blob (git has no textconv process mode), so the
     /// identityCommand runs per blob here. Never set diff.*.cachetextconv: its
-    /// notes would store plaintext in shared refs.
+    /// notes would store plaintext in shared refs. A version this worktree
+    /// already saw shows from its own plaintext store, with no key.
     pub(crate) fn textconv(&self, path: impl AsRef<Path>) -> Result<()> {
         log::info!("Decrypting file to show in diff");
         let data = fs::read(path)?;
+        if data.starts_with(age::MAGIC)
+            && let Some((_, plain)) = self.ctx.load_plain(&data)?
+        {
+            return Ok(io::stdout().write_all(&plain)?);
+        }
+        if self.keyless()? && data.starts_with(age::MAGIC) {
+            let hash = blake3::hash(&data).to_hex();
+            let line = format!("{KEYLESS_TEXTCONV} {}\n", &hash.as_str()[..12]);
+            return Ok(io::stdout().write_all(line.as_bytes())?);
+        }
         let result = match age::decrypt_with(self.identities()?, &data)? {
-            Some(rv) => rv,
+            Some(rv) => {
+                self.remember(&data, cache::UNKNOWN_RECIPIENTS, &rv)?;
+                rv
+            }
             None => {
                 log::info!("File isn't encrypted, probably a working copy; showing as is.");
                 data
@@ -190,6 +344,35 @@ impl<C: Context> CommandContext<C> {
         };
         Ok(io::stdout().write_all(&result)?)
     }
+}
+
+/// Through the AgeIdentities container, so the anchored, namespaced git-config
+/// lookup is shared with the rest of the CLI: a bare `list_config("identity")`
+/// matched any entry whose name contained "identity".
+fn identity_paths<C: Context>(ctx: &C) -> Result<Vec<String>> {
+    Ok(ctx
+        .age_identities()
+        .list()?
+        .into_iter()
+        .map(|i| i.path)
+        .collect())
+}
+
+/// Every identity at hand: configured files, `GIT_AGECRYPT_IDENTITY` and
+/// what each identityCommand prints.
+pub(crate) fn identities_at_hand<C: Context>(ctx: &C) -> Result<Identities> {
+    let mut ids = age::load_identities(&identity_paths(ctx)?)?;
+    if let Some(text) = ctx.identity_env() {
+        ids.extend(age::identities_from_text(&text).context(IDENTITY_ENV)?);
+    }
+    for command in ctx.identity_commands()? {
+        let printed = run_identity_command(&command)?;
+        ids.extend(
+            age::identities_from_text(printed.expose_secret())
+                .with_context(|| format!("identityCommand {command:?} output"))?,
+        );
+    }
+    Ok(ids)
 }
 
 /// The shell git itself runs filter commands through: `sh -c` on unix and
@@ -234,7 +417,7 @@ fn run_identity_command(command: &str) -> Result<SecretString> {
 pub(crate) mod testing {
     use super::*;
     use crate::config::{AgeIdentity, AppConfig, Container};
-    use crate::ctx::Context as CtxTrait;
+    use crate::ctx::{Context as CtxTrait, Seen};
     use crate::git;
     use ::age::secrecy::ExposeSecret;
     use std::cell::RefCell;
@@ -245,6 +428,7 @@ pub(crate) mod testing {
         pub workdir: PathBuf,
         pub gitdir: PathBuf,
         pub head: RefCell<HashMap<PathBuf, Vec<u8>>>,
+        pub index: RefCell<HashMap<PathBuf, Vec<u8>>>,
         /// Paths whose HEAD lookup fails like an unreadable object store.
         pub broken: RefCell<HashSet<PathBuf>>,
     }
@@ -256,6 +440,19 @@ pub(crate) mod testing {
         fn path(&self) -> &Path {
             &self.gitdir
         }
+        fn has_blob(&self, _: &[u8]) -> git::Result<bool> {
+            Ok(false)
+        }
+
+        fn get_index_contents(&self, path: &Path) -> git::Result<Vec<u8>> {
+            let rel = path.strip_prefix(&self.workdir).unwrap_or(path);
+            self.index
+                .borrow()
+                .get(rel)
+                .cloned()
+                .ok_or_else(|| git::Error::NotExist(rel.display().to_string()))
+        }
+
         fn get_file_contents(&self, path: &Path) -> git::Result<Vec<u8>> {
             let rel = path.strip_prefix(&self.workdir).unwrap_or(path);
             if self.broken.borrow().contains(rel) {
@@ -314,6 +511,9 @@ pub(crate) mod testing {
     pub(crate) struct TestContext {
         pub repo: TestRepo,
         pub cache: RefCell<HashMap<PathBuf, CacheEntry>>,
+        pub plain: RefCell<HashMap<Vec<u8>, Seen>>,
+        /// Wired by `on`: keeps plaintext, passes ciphertext through keyless.
+        pub on: bool,
         pub identities: Vec<String>,
         pub identity_commands: Vec<String>,
         pub config_path: PathBuf,
@@ -336,11 +536,40 @@ pub(crate) mod testing {
             Ok(self.cache.borrow().get(path).cloned())
         }
 
+        fn cached_plaintext_hashes(&self) -> Result<std::collections::HashSet<[u8; 32]>> {
+            Ok(self
+                .cache
+                .borrow()
+                .values()
+                .map(|e| e.plaintext_hash)
+                .collect())
+        }
+
         fn current_exe(&self) -> Result<String> {
             unimplemented!()
         }
         fn remove_sidecar_files(&self) -> Result<()> {
             unimplemented!()
+        }
+
+        fn store_plain(
+            &self,
+            ciphertext: &[u8],
+            recipients: [u8; 32],
+            plaintext: &[u8],
+        ) -> Result<()> {
+            self.plain
+                .borrow_mut()
+                .insert(ciphertext.to_vec(), (recipients, plaintext.to_vec()));
+            Ok(())
+        }
+
+        fn load_plain(&self, ciphertext: &[u8]) -> Result<Option<Seen>> {
+            Ok(self.plain.borrow().get(ciphertext).cloned())
+        }
+
+        fn wired_by_on(&self) -> Result<bool> {
+            Ok(self.on)
         }
 
         fn age_identities(&self) -> Box<dyn Container<Item = AgeIdentity> + '_> {
@@ -351,6 +580,15 @@ pub(crate) mod testing {
 
         fn identity_commands(&self) -> Result<Vec<String>> {
             Ok(self.identity_commands.clone())
+        }
+
+        // The developer's own environment must not reach the fixture.
+        fn identity_env(&self) -> Option<String> {
+            None
+        }
+
+        fn pinned_policy(&self) -> Result<Option<String>> {
+            Ok(None)
         }
 
         fn config(&self) -> Result<AppConfig> {
@@ -407,9 +645,12 @@ pub(crate) mod testing {
                     workdir: workdir.clone(),
                     gitdir,
                     head: RefCell::new(HashMap::new()),
+                    index: RefCell::new(HashMap::new()),
                     broken: RefCell::new(HashSet::new()),
                 },
                 cache: RefCell::new(HashMap::new()),
+                plain: RefCell::new(HashMap::new()),
+                on: false,
                 identities: vec![identity_path.to_string_lossy().into_owned()],
                 identity_commands: vec![],
                 config_path,
@@ -643,7 +884,7 @@ mod tests {
     #[test]
     fn get_identities_returns_configured_paths() {
         let fx = Fixture::new();
-        let ids = fx.cmd.get_identities().unwrap();
+        let ids = identity_paths(&fx.cmd.ctx).unwrap();
         assert_eq!(ids.len(), 1);
         assert!(ids[0].ends_with("test.key"));
     }

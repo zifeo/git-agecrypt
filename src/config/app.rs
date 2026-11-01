@@ -104,7 +104,9 @@ impl AppConfig {
     }
 
     /// Edit the file in place so comments, layout and unrelated tables
-    /// survive; only entries that changed are rewritten.
+    /// survive; only entries that changed are rewritten. Any edit voids the
+    /// signed policy's `[signature]`: it is dropped, and `git-agecrypt sign`
+    /// writes a new one.
     pub fn save(&self) -> Result<()> {
         let text = match fs::read_to_string(&self.path) {
             Ok(text) => text,
@@ -113,6 +115,7 @@ impl AppConfig {
         };
         let mut doc: toml_edit::DocumentMut =
             text.parse().context("Couldn't parse configuration file")?;
+        doc.remove("signature");
         if self.keys.is_empty() {
             doc.remove("keys");
         } else {
@@ -187,6 +190,14 @@ impl AppConfig {
             }
         }
         Ok(out)
+    }
+
+    /// Every `config` entry with its resolved recipients, sorted by pattern.
+    pub fn resolved(&self) -> Result<BTreeMap<String, Vec<String>>> {
+        self.config
+            .iter()
+            .map(|(p, rs)| Ok((p.to_string_lossy().into_owned(), self.resolve(rs)?)))
+            .collect()
     }
 
     /// Name keys, then grant the name on `paths`: `teo` stands for both

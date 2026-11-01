@@ -13,6 +13,15 @@ use age::{
 };
 use anyhow::{Context, Result, bail};
 
+/// age's file header, the first line of every ciphertext.
+pub(crate) const MAGIC: &[u8] = b"age-encryption.org/v1";
+
+/// Ciphertext whose whole header parses: the first line alone could open a
+/// plaintext file.
+pub(crate) fn is_ciphertext(data: &[u8]) -> bool {
+    data.starts_with(MAGIC) && Decryptor::new(data).is_ok()
+}
+
 #[cfg(test)]
 pub(crate) fn decrypt(
     identities: &[impl AsRef<Path>],
@@ -75,7 +84,7 @@ pub(crate) fn decrypt_with(
 const PQ_SECRET_PREFIX: &str = "AGE-SECRET-KEY-PQ-1";
 const PQ_PLUGIN: &str = "age-plugin-pq";
 
-/// Identities from the text an `identityCommand` printed (an identity file).
+/// Identities from identity file text (an `identityCommand` output, `GIT_AGECRYPT_IDENTITY`).
 pub(crate) fn identities_from_text(text: &str) -> Result<Vec<Box<dyn Identity>>> {
     // Only the post-quantum lines go to age-plugin-pq: it rejects anything else.
     let (pq, other): (Vec<&str>, Vec<&str>) = text
@@ -89,12 +98,12 @@ pub(crate) fn identities_from_text(text: &str) -> Result<Vec<Box<dyn Identity>>>
     }
     let text = SecretString::from(joined);
     let ids = IdentityFile::from_buffer(io::Cursor::new(text.expose_secret().as_bytes()))
-        .context("identityCommand output is not an age identity file")?
+        .context("not an age identity file")?
         .with_callbacks(NoCallbacks)
         .into_identities()
-        .context("identityCommand output holds no usable identity")?;
+        .context("holds no usable identity")?;
     if ids.is_empty() {
-        bail!("identityCommand printed no identity");
+        bail!("holds no identity");
     }
     Ok(ids)
 }
