@@ -11,6 +11,15 @@ use age::{
 };
 use anyhow::{Context, Result, bail};
 
+/// age's file header, the first line of every ciphertext.
+pub(crate) const MAGIC: &[u8] = b"age-encryption.org/v1";
+
+/// Ciphertext whose whole header parses: the first line alone could open a
+/// plaintext file.
+pub(crate) fn is_ciphertext(data: &[u8]) -> bool {
+    data.starts_with(MAGIC) && Decryptor::new(data).is_ok()
+}
+
 #[cfg(test)]
 pub(crate) fn decrypt(
     identities: &[impl AsRef<Path>],
@@ -67,15 +76,15 @@ pub(crate) fn decrypt_with(
     })
 }
 
-/// Identities from the text an `identityCommand` printed (an identity file).
+/// Identities from identity file text (an `identityCommand` output, `GIT_AGECRYPT_IDENTITY`).
 pub(crate) fn identities_from_text(text: &str) -> Result<Vec<Box<dyn Identity>>> {
     let ids = IdentityFile::from_buffer(io::Cursor::new(text.as_bytes()))
-        .context("identityCommand output is not an age identity file")?
+        .context("not an age identity file")?
         .with_callbacks(NoCallbacks)
         .into_identities()
-        .context("identityCommand output holds no usable identity")?;
+        .context("holds no usable identity")?;
     if ids.is_empty() {
-        bail!("identityCommand printed no identity");
+        bail!("holds no identity");
     }
     // `into_identities` hands back `Send + Sync` boxes since age 0.12.
     Ok(ids.into_iter().map(|i| i as Box<dyn Identity>).collect())

@@ -8,6 +8,7 @@ use anyhow::Context as _;
 use crate::{Result, git};
 
 use crate::config::Validated;
+use crate::ctx::LOCK_KEY;
 use crate::git::Repository;
 use crate::{cache::CacheEntry, config::AgeIdentity, ctx::Context, gitcli};
 
@@ -34,6 +35,10 @@ impl<C: Context> CommandContext<C> {
         )?;
         ensure_state(repo.set_config("filter.git-agecrypt.clean", &format!("{exe} clean -f %f")))?;
         ensure_state(repo.set_config("diff.git-agecrypt.textconv", &format!("{exe} textconv")))?;
+        // `init` decrypts in every worktree: it replaces an `on` baseline.
+        for value in repo.list_config(&format!("^{}$", regex::escape(LOCK_KEY)))? {
+            ensure_state(repo.remove_config(LOCK_KEY, &value))?;
+        }
         if process {
             ensure_state(repo.set_config(PROCESS_KEY, &format!("{exe} process")))?;
         } else {
@@ -51,6 +56,11 @@ impl<C: Context> CommandContext<C> {
     /// encrypted files when empty.
     pub(crate) fn rekey(&self, paths: Vec<PathBuf>) -> Result<()> {
         let root = self.ctx.repo().workdir().to_path_buf();
+        // Locked, clean passes ciphertext through untouched: rekey would be a
+        // no-op.
+        if super::worktree::locked(&self.ctx)? {
+            anyhow::bail!("rekey needs this worktree unlocked: git-agecrypt on first");
+        }
         let cwd = std::env::current_dir().context("Cannot determine current directory")?;
         let specs: Vec<String> = paths
             .iter()
@@ -181,7 +191,7 @@ fn ensure_state(result: git::Result<()>) -> Result<()> {
 /// re-parsed by a POSIX shell (msys2 sh on Windows). Plain double quotes
 /// handle spaces; we additionally backslash-escape `\` and `"` so paths
 /// containing those characters round-trip safely.
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
