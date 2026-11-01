@@ -14,6 +14,7 @@ pub(crate) fn run(args: Args, ctx: impl Context) -> Result<()> {
 }
 
 fn run_internal_command(commands: InternalCommands, ctx: impl Context) -> Result<()> {
+    worktree::use_plugin_dirs(&ctx)?;
     let cmd = internal::CommandContext::new(ctx);
     match commands {
         InternalCommands::Clean { file } => cmd.clean(file),

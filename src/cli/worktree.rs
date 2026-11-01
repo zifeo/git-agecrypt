@@ -9,7 +9,7 @@
 //! longer matches it: both fall back to locked.
 
 use std::{
-    collections::HashSet,
+    collections::{BTreeSet, HashSet},
     fs,
     path::{Path, PathBuf},
     time::{Duration, UNIX_EPOCH},
@@ -19,7 +19,7 @@ use anyhow::{Context as _, Result, bail};
 
 use super::public::shell_quote;
 use crate::{
-    ctx::{Context, IDENTITY_ENV, LOCK_KEY},
+    ctx::{Context, IDENTITY_ENV, LOCK_KEY, PLUGIN_DIR_KEY},
     git::Repository,
     gitcli, policy,
 };
@@ -105,7 +105,63 @@ fn write_baseline(root: &Path, exe: &str) -> Result<()> {
     Ok(())
 }
 
-fn write_unlock(root: &Path, gitdir: &Path, exe: &str, pinned: &str) -> Result<()> {
+/// The real directory of every plugin the rings encrypt to, as this shell's
+/// PATH finds it.
+fn plugin_dirs<C: Context>(ctx: &C) -> Result<BTreeSet<String>> {
+    let recipients: Vec<String> = ctx.config()?.resolved()?.into_values().flatten().collect();
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs = BTreeSet::new();
+    for binary in crate::age::plugin_binaries(&recipients) {
+        let found = std::env::split_paths(&path)
+            .map(|dir| dir.join(&binary))
+            .find(|p| p.is_file())
+            .with_context(|| {
+                format!("{binary} is not on the PATH: install it, then run on again")
+            })?;
+        let real = fs::canonicalize(&found)?;
+        if real.file_name() != Some(binary.as_ref()) {
+            bail!(
+                "{binary} on the PATH is {} and runs {}, a version manager shim: \
+                 put the real {binary} first on the PATH (mise activate), then run on again",
+                found.display(),
+                real.display()
+            );
+        }
+        let dir = real.parent().context("plugin has no directory")?;
+        dirs.insert(dir.to_str().context("plugin path is not UTF-8")?.to_owned());
+    }
+    Ok(dirs)
+}
+
+/// Put the plugin directories `on` found first on this process's PATH.
+pub(crate) fn use_plugin_dirs<C: Context>(ctx: &C) -> Result<()> {
+    let dirs = ctx.plugin_dirs()?;
+    if dirs.is_empty() {
+        return Ok(());
+    }
+    for dir in &dirs {
+        if !Path::new(dir).is_dir() {
+            bail!("{PLUGIN_DIR_KEY} {dir} is gone (plugin upgraded?): run git-agecrypt on again");
+        }
+    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let joined = std::env::join_paths(
+        dirs.iter()
+            .map(PathBuf::from)
+            .chain(std::env::split_paths(&path)),
+    )?;
+    // SAFETY: runs before the filter spawns a thread or a child.
+    unsafe { std::env::set_var("PATH", joined) };
+    Ok(())
+}
+
+fn write_unlock(
+    root: &Path,
+    gitdir: &Path,
+    exe: &str,
+    pinned: &str,
+    plugin_dirs: &BTreeSet<String>,
+) -> Result<()> {
     let include = gitdir.join(INCLUDE);
     let _ = fs::remove_file(&include);
     let inc = include.to_str().context("gitdir is not UTF-8")?;
@@ -118,6 +174,9 @@ fn write_unlock(root: &Path, gitdir: &Path, exe: &str, pinned: &str) -> Result<(
         root,
         &["config", "-f", inc, "diff.git-agecrypt.textconv", &textconv],
     )?;
+    for dir in plugin_dirs {
+        gitcli::run(root, &["config", "-f", inc, "--add", PLUGIN_DIR_KEY, dir])?;
+    }
     let section = include_section(gitdir);
     local(root, &["--remove-section", &section]);
     gitcli::run(
@@ -319,6 +378,7 @@ pub(crate) fn on<C: Context>(ctx: &C, trust: Option<PathBuf>) -> Result<()> {
     let policy = policy::Policy::read(&root)?;
     let signer = policy::verify(&trust, &policy)?;
     policy::accept(&root, &policy)?;
+    let plugin_dirs = plugin_dirs(ctx)?;
 
     let gitdir = gitdir(&root)?;
     // Our include file still in the gitdir but not matching (the repo moved)
@@ -347,7 +407,7 @@ pub(crate) fn on<C: Context>(ctx: &C, trust: Option<PathBuf>) -> Result<()> {
         after
     };
     write_baseline(&root, &exe)?;
-    write_unlock(&root, &gitdir, &exe, &policy.digest())?;
+    write_unlock(&root, &gitdir, &exe, &policy.digest(), &plugin_dirs)?;
     if let Err(e) = refresh(&root, &refresh_set) {
         // Back to locked, with ciphertext everywhere, before reporting.
         clear_unlock(&root, &gitdir);

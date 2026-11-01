@@ -543,6 +543,13 @@ ssh = """
   `on` reads every ring blob the index holds with its key, so a re-pin learns
   them without rewriting a file. `off` deletes the store with the rest of the
   cache.
+- **Plugins from any git client.** age runs a plugin (`age-plugin-pq`) by its
+  canonical path from a temporary directory, so a version manager shim
+  (mise, asdf) first on the PATH of a GUI client runs the manager, not the
+  plugin. `on` records the real directory of every plugin the rings encrypt
+  to, as the owner's shell finds it (`git-agecrypt.plugin.dir`), and refuses
+  a shim. The filters put it first on their PATH. After a plugin upgrade
+  removes that directory, they fail until `on` runs again.
 - **Key names.** `[keys]` names a key or a person's keys; `config` lists
   names or recipients. An unknown name fails, never encrypts to fewer people.
   `config add --name` and `config remove` edit the file in place (comments

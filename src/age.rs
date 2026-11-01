@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     io::{self, ErrorKind as IoErrorKind, Read, Write},
     path::Path,
     process::{Command, Stdio},
@@ -227,6 +228,21 @@ fn load_public_keys(public_keys: &[impl AsRef<str>]) -> Result<Vec<Box<dyn Recip
     }
 
     Ok(recipients)
+}
+
+/// Plugin binaries (`age-plugin-pq`) encrypting to `public_keys` spawns.
+pub(crate) fn plugin_binaries(public_keys: &[impl AsRef<str>]) -> BTreeSet<String> {
+    public_keys
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|k| {
+            k.parse::<age::x25519::Recipient>().is_err()
+                && k.parse::<age::ssh::Recipient>().is_err()
+        })
+        .filter_map(|k| k.parse::<plugin::Recipient>().ok())
+        .filter(|r| !matches!(r.plugin(), "tag" | "tagpq"))
+        .map(|r| format!("age-plugin-{}", r.plugin()))
+        .collect()
 }
 
 pub(crate) fn validate_public_keys(public_keys: &[impl AsRef<str>]) -> Result<()> {
