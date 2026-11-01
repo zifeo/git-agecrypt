@@ -23,6 +23,12 @@ pub(crate) const IDENTITY_ENV: &str = "GIT_AGECRYPT_IDENTITY";
 /// the checkout and the process filter decrypts in every worktree.
 pub(crate) const LOCK_KEY: &str = "git-agecrypt.policy.locked";
 
+/// Directories of the age plugins, found by `on` in the owner's shell. age
+/// runs a plugin by its canonical path from a temporary directory, so a
+/// version manager shim (mise, asdf) first on the PATH of a GUI git client
+/// runs the manager itself, not the plugin.
+pub(crate) const PLUGIN_DIR_KEY: &str = "git-agecrypt.plugin.dir";
+
 /// Recipients fingerprint and plaintext of a ciphertext this worktree saw.
 pub(crate) type Seen = ([u8; 32], Vec<u8>);
 
@@ -85,6 +91,9 @@ pub(crate) trait Context {
     /// Policy digest pinned by `git-agecrypt on`, present only in an unlocked
     /// worktree. When set, clean refuses to encrypt under any other policy.
     fn pinned_policy(&self) -> Result<Option<String>>;
+
+    /// [`PLUGIN_DIR_KEY`] values, set only in a worktree unlocked by `on`.
+    fn plugin_dirs(&self) -> Result<Vec<String>>;
 
     fn config(&self) -> Result<AppConfig>;
 }
@@ -276,6 +285,12 @@ impl<R: git::Repository> Context for ContextWrapper<R> {
             .repo
             .list_config(r"^git-agecrypt\.policy\.pinned$")?
             .pop())
+    }
+
+    fn plugin_dirs(&self) -> Result<Vec<String>> {
+        Ok(self
+            .repo
+            .list_config(&format!("^{}$", regex::escape(PLUGIN_DIR_KEY)))?)
     }
 
     fn config(&self) -> Result<AppConfig> {

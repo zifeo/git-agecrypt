@@ -591,6 +591,10 @@ pub(crate) mod testing {
             Ok(None)
         }
 
+        fn plugin_dirs(&self) -> Result<Vec<String>> {
+            Ok(vec![])
+        }
+
         fn config(&self) -> Result<AppConfig> {
             Ok(AppConfig::load(&self.config_path, &self.repo.workdir)?)
         }

@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeSet,
     io::{self, ErrorKind as IoErrorKind, Read},
     path::Path,
 };
@@ -226,6 +227,23 @@ pub(crate) fn check_recipient_mix(public_keys: &[impl AsRef<str>]) -> Result<()>
         );
     }
     Ok(())
+}
+
+/// Plugin binaries (`age-plugin-yubikey`, ...) encrypting to `public_keys` spawns.
+#[allow(deprecated)] // the classic recipient types, see `load_public_keys`
+pub(crate) fn plugin_binaries(public_keys: &[impl AsRef<str>]) -> BTreeSet<String> {
+    public_keys
+        .iter()
+        .map(AsRef::as_ref)
+        .filter(|k| {
+            k.parse::<age::x25519::Recipient>().is_err()
+                && k.parse::<age::ssh::Recipient>().is_err()
+                && k.parse::<age::pq::Recipient>().is_err()
+        })
+        .filter_map(|k| k.parse::<plugin::Recipient>().ok())
+        .filter(|r| !matches!(r.plugin(), "tag" | "tagpq"))
+        .map(|r| format!("age-plugin-{}", r.plugin()))
+        .collect()
 }
 
 pub(crate) fn validate_public_keys(public_keys: &[impl AsRef<str>]) -> Result<()> {

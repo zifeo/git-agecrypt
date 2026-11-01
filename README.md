@@ -547,9 +547,7 @@ ssh = """
 - **Identities, once per git command.** `identityCommand` prints an age identity
   file (a secret-manager read, `cat`, …). `on` wires the long-running filter
   (`filter.git-agecrypt.process`), so one process serves a whole checkout and
-  the command runs once, not once per file. Post-quantum
-  `AGE-SECRET-KEY-PQ-1` identities go through `age-plugin-pq` until the age
-  crate supports them.
+  the command runs once, not once per file.
 - **Or the key only for `on`.** `GIT_AGECRYPT_IDENTITY` holds the identity
   file text itself (never a path), for a secret manager that fills a
   variable for one command, such as a Lade rule on `git-agecrypt on`. `on`
@@ -568,6 +566,13 @@ ssh = """
   `on` reads every ring blob the index holds with its key, so a re-pin learns
   them without rewriting a file. `off` deletes the store with the rest of the
   cache.
+- **Plugins from any git client.** age runs a plugin (`age-plugin-yubikey`, ...) by its
+  canonical path from a temporary directory, so a version manager shim
+  (mise, asdf) first on the PATH of a GUI client runs the manager, not the
+  plugin. `on` records the real directory of every plugin the rings encrypt
+  to, as the owner's shell finds it (`git-agecrypt.plugin.dir`), and refuses
+  a shim. The filters put it first on their PATH. After a plugin upgrade
+  removes that directory, they fail until `on` runs again.
 - **Key names.** `[keys]` names a key or a person's keys; `config` lists
   names or recipients. An unknown name fails, never encrypts to fewer people.
   `config add --name` and `config remove` edit the file in place (comments

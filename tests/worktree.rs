@@ -393,3 +393,127 @@ fn verify_and_on_need_a_trust_anchor() {
         assert!(stderr(&out).contains("no trust anchor"), "{}", stderr(&out));
     }
 }
+
+/// A recipient of a plugin named `test`: encrypting to it runs `age-plugin-test`.
+const PLUGIN_RECIPIENT: &str =
+    "age1test1qqqsyqcyq5rqwzqfpg9scrgwpugpzysnzs23v9ccrydpk8qarc0sw49937";
+
+/// ring-b encrypts to a plugin recipient. Its plugin goes to `plugins`, which
+/// must be on the PATH whenever recipients are validated.
+fn plugin_ring_b(r: &Repo) -> std::path::PathBuf {
+    let plugin_dir = r.outside("plugins");
+    script(
+        &plugin_dir.join("age-plugin-test"),
+        &r.outside("plugin.log"),
+    );
+    let toml = fs::read_to_string(r.root.join("git-agecrypt.toml")).unwrap();
+    let line = toml
+        .lines()
+        .find(|l| l.starts_with("\"ring-b/**\""))
+        .unwrap()
+        .to_owned();
+    r.write(
+        "git-agecrypt.toml",
+        &toml.replace(&line, &format!("\"ring-b/**\" = [\"{PLUGIN_RECIPIENT}\"]")),
+    );
+    ok(with_path_first(r, &plugin_dir, bin(), &["sign"]), "sign");
+    r.git_ok(&["commit", "-q", "-am", "plugin ring"]);
+    plugin_dir
+}
+
+/// An executable shell script at `path` that appends its name and arguments to `log`.
+fn script(path: &std::path::Path, log: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(
+        path,
+        format!("#!/bin/sh\necho \"$0 $*\" >> '{}'\nexit 1\n", log.display()),
+    )
+    .unwrap();
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A mise-style shim: `age-plugin-test` is a symlink to the version manager.
+fn shim_dir(r: &Repo) -> std::path::PathBuf {
+    let shims = r.outside("shims");
+    script(&r.outside("manager/mise"), &r.outside("manager.log"));
+    fs::create_dir_all(&shims).unwrap();
+    std::os::unix::fs::symlink(r.outside("manager/mise"), shims.join("age-plugin-test")).unwrap();
+    shims
+}
+
+fn with_path_first<P: duct::IntoExecutablePath>(
+    r: &Repo,
+    dir: &std::path::Path,
+    program: P,
+    args: &[&str],
+) -> std::process::Output {
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap());
+    cmd(program, args)
+        .dir(&r.root)
+        .env("PATH", path)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env_remove(IDENTITY_ENV)
+        .stdout_capture()
+        .stderr_capture()
+        .unchecked()
+        .run()
+        .unwrap()
+}
+
+#[test]
+fn on_refuses_a_plugin_that_is_a_version_manager_shim() {
+    let r = Repo::new();
+    plugin_ring_b(&r);
+    let shims = shim_dir(&r);
+    let trust = r.trust();
+    let out = with_path_first(
+        &r,
+        &shims,
+        bin(),
+        &["on", "--trust", trust.to_str().unwrap()],
+    );
+    assert!(!out.status.success());
+    assert!(
+        stderr(&out).contains("version manager shim"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn filters_run_the_plugin_on_found_even_behind_a_shim() {
+    let r = Repo::new();
+    let plugin_dir = plugin_ring_b(&r);
+    let trust = r.trust();
+    ok(
+        with_path_first(
+            &r,
+            &plugin_dir,
+            bin(),
+            &["on", "--trust", trust.to_str().unwrap()],
+        ),
+        "on",
+    );
+    let recorded = r.git_ok(&["config", "--get-all", "git-agecrypt.plugin.dir"]);
+    assert_eq!(
+        recorded.trim(),
+        fs::canonicalize(&plugin_dir).unwrap().to_str().unwrap()
+    );
+
+    // A GUI client puts a version manager's shims first on PATH.
+    let shims = shim_dir(&r);
+    r.write(B, "payload\n");
+    with_path_first(&r, &shims, "git", &["add", B]);
+    let log = fs::read_to_string(r.outside("plugin.log")).unwrap_or_default();
+    assert!(
+        log.contains("--age-plugin=recipient-v1"),
+        "plugin log: {log:?}"
+    );
+    assert!(!r.outside("manager.log").exists(), "the shim ran");
+
+    fs::remove_dir_all(&plugin_dir).unwrap();
+    let add = with_path_first(&r, &shims, "git", &["add", B]);
+    assert!(!add.status.success());
+    assert!(stderr(&add).contains("is gone"), "{}", stderr(&add));
+}
